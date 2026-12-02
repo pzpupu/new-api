@@ -4,7 +4,6 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -18,14 +17,6 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		codeStr = string(code[0])
 	}
 	userId := c.GetInt("id")
-	// 自动分组会在重试时更新为实际选中的分组；日志应优先记录该值，而不是笼统的 "auto"。
-	group := common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
-	if group == "" {
-		group = common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-	}
-	if group == "" {
-		group = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	}
 	_, preparedPluginRoute := c.Get(pluginruntime.ContextKeyRouteRequest)
 	if !preparedPluginRoute || !RespondTaskPluginError(c, &dto.TaskError{
 		Code:       codeStr,
@@ -41,11 +32,7 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		})
 	}
 	c.Abort()
-	if group == "" {
-		logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
-		return
-	}
-	logger.LogError(c.Request.Context(), common.LogText("user %d | group %s | %s", userId, group, message))
+	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
 }
 
 // invalidRequestStatus is the status of a request whose body could not be
