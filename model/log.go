@@ -282,6 +282,12 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+	if _, ossURI, ok := common.RecordOssLogTarget(c, username, tokenName); ok {
+		if other == nil {
+			other = NewLogOther()
+		}
+		other.SetAdmin("oss_object_uri", ossURI)
+	}
 	otherStr := other.JSONString()
 	// 强制记录客户端 IP（忽略用户 RecordIpLog 开关）
 	log := &Log{
@@ -330,6 +336,12 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
+	var ossURI string
+	var hasOssURI bool
+	if c != nil {
+		// 即使未开启消费日志落库（LogConsumeEnabled=false），仍需在此绑定 OSS Key 以触发请求结束后的异步上传。
+		_, ossURI, hasOssURI = common.RecordOssLogTarget(c, c.GetString("username"), params.TokenName)
+	}
 	if !common.LogConsumeEnabled {
 		return
 	}
@@ -339,6 +351,12 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
 	other := params.Other
+	if hasOssURI {
+		if other == nil {
+			other = NewLogOther()
+		}
+		other.SetAdmin("oss_object_uri", ossURI)
+	}
 	content := other.setContent(params.Content)
 	otherStr := other.JSONString()
 	// 强制记录客户端 IP（忽略用户 RecordIpLog 开关）

@@ -232,6 +232,8 @@ export interface LogOtherData {
     }
     // Reject / intercept reason (admin only)
     reject_reason?: string
+    // 阿里云 OSS 请求记录对象 URI（仅管理员可见）
+    oss_object_uri?: string
     task_plugin?: TaskPluginInfo
   }
   root_info?: {

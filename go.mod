@@ -91,6 +91,7 @@ require (
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
+	golang.org/x/time v0.4.0 // indirect
 )
 
 require (
@@ -179,6 +180,7 @@ require (
 	github.com/QuantumNous/new-api/pluginkit v0.0.0
 	github.com/QuantumNous/new-api/relaykit v0.3.8
 	github.com/QuantumNous/new-api/tokenkit v0.0.0
+	github.com/aliyun/alibabacloud-oss-go-sdk-v2 v1.6.2
 )
 
 replace github.com/QuantumNous/new-api/pluginkit => ./pluginkit

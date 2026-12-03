@@ -74,6 +74,7 @@ import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
+import { AuditDetailValue } from '../../audit/components/audit-detail-value'
 import type { UsageLog } from '../../data/schema'
 import {
   parseLogOther,
@@ -725,6 +726,19 @@ export function DetailsDialog(props: DetailsDialogProps) {
               label={t('Upstream Request ID')}
               value={props.log.upstream_request_id}
               mono
+            />
+          )}
+          {props.isAdmin && other?.admin_info?.oss_object_uri && (
+            <DetailRow
+              label={t('Request Record')}
+              value={
+                <AuditDetailValue
+                  label={t('Request Record')}
+                  value={other.admin_info.oss_object_uri}
+                  mono
+                  copyable
+                />
+              }
             />
           )}
 

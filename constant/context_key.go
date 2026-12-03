@@ -91,4 +91,12 @@ const (
 	ContextKeyTokenAuditParams ContextKey = "token_audit_params"
 	// ContextKeyTokenAuditSucceeded disambiguates token responses that exceed the audit buffer.
 	ContextKeyTokenAuditSucceeded ContextKey = "token_audit_succeeded"
+
+	// ContextKeyOssLogEligible 由 OssLogger 中间件在命中目标 LLM 路由且 OSS 已启用时写入，
+	// 标识当前请求具备 OSS 记录资格，生命周期贯穿单次 HTTP 请求，供日志落库层判断是否绑定 OSS 对象。
+	ContextKeyOssLogEligible ContextKey = "oss_log_eligible"
+	// ContextKeyOssLogKey 由 RecordConsumeLog / RecordErrorLog 在实际落库或结算时写入本次请求
+	// 最终绑定的 OSS Object Key；在渠道重试场景下复用首次生成的 Key 以保证幂等，
+	// 请求结束后由 OssLogger 读取并异步上传。
+	ContextKeyOssLogKey ContextKey = "oss_log_key"
 )
