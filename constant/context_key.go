@@ -99,4 +99,7 @@ const (
 	// 最终绑定的 OSS Object Key；在渠道重试场景下复用首次生成的 Key 以保证幂等，
 	// 请求结束后由 OssLogger 读取并异步上传。
 	ContextKeyOssLogKey ContextKey = "oss_log_key"
+	// ContextKeyOssLogTrace 保存单次请求的 *common.OssLogTrace 结构化观测容器，
+	// 仅在 OSS 日志启用且命中目标 LLM 路由时由 OssLogger 初始化，生命周期贯穿单次 HTTP 请求。
+	ContextKeyOssLogTrace ContextKey = "oss_log_trace"
 )
