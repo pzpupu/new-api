@@ -74,25 +74,26 @@ func SanitizeOssPathSegment(s string) string {
 	return cleaned
 }
 
-// BuildOssLogObjectKey 根据用户名、请求 ID 与令牌名称构造规范化的 OSS Object Key：
-// newapi_logs/{username}/{YYYYMMDD}/{token_name}/{request_id}.json。
-// 要求 requestId 至少包含 8 个字符；若清理后的 requestId 退化为 "_default" 则返回 false。
-func BuildOssLogObjectKey(username, requestId, tokenName string) (string, bool) {
+// BuildOssLogObjectKey 根据用户 ID、令牌 ID 与请求 ID 构造规范化的 OSS Object Key：
+// newapi_logs/{YYYYMMDD}/{user_id}/{token_id}/{request_id}.json。
+// 要求 requestId 至少包含 8 个字符；若清理后的日期段或 requestId 退化为 "_default" 则返回 false。
+// 非正整数的 userId 或 tokenId（例如 Playground 无令牌请求 tokenId=0）统一规范为 0。
+func BuildOssLogObjectKey(userId, tokenId int, requestId string) (string, bool) {
 	requestIdRunes := []rune(requestId)
 	if len(requestIdRunes) < 8 {
 		return "", false
 	}
 	datePart := SanitizeOssPathSegment(string(requestIdRunes[:8]))
 	safeRequestId := SanitizeOssPathSegment(requestId)
-	if safeRequestId == "_default" {
+	if datePart == "_default" || safeRequestId == "_default" {
 		return "", false
 	}
 	key := fmt.Sprintf(
-		"%s/%s/%s/%s/%s.json",
+		"%s/%s/%d/%d/%s.json",
 		ossLogKeyPrefix,
-		SanitizeOssPathSegment(username),
 		datePart,
-		SanitizeOssPathSegment(tokenName),
+		max(userId, 0),
+		max(tokenId, 0),
 		safeRequestId,
 	)
 	return key, true
@@ -100,7 +101,8 @@ func BuildOssLogObjectKey(username, requestId, tokenName string) (string, bool) 
 
 // RecordOssLogTarget 为具备 OSS 记录资格的请求生成并绑定唯一的 OSS Object Key 与 URI（oss://{bucket}/{key}）。
 // 若请求已在同一生命周期内的前次错误日志写入阶段绑定过 Key（渠道重试场景），直接复用既有 Key 以保证幂等。
-func RecordOssLogTarget(c *gin.Context, username, tokenName string) (ossKey string, ossURI string, ok bool) {
+// 当入参 userId 或 tokenId <= 0 时，回退读取 Gin 上下文中的 ContextKeyUserId / ContextKeyTokenId。
+func RecordOssLogTarget(c *gin.Context, userId, tokenId int) (ossKey string, ossURI string, ok bool) {
 	if c == nil || !GetContextKeyBool(c, constant.ContextKeyOssLogEligible) {
 		return "", "", false
 	}
@@ -112,14 +114,14 @@ func RecordOssLogTarget(c *gin.Context, username, tokenName string) (ossKey stri
 	if existingKey := GetContextKeyString(c, constant.ContextKeyOssLogKey); existingKey != "" {
 		return existingKey, "oss://" + bucket + "/" + existingKey, true
 	}
-	if username == "" {
-		username = GetContextKeyString(c, constant.ContextKeyUserName)
+	if userId <= 0 {
+		userId = GetContextKeyInt(c, constant.ContextKeyUserId)
 	}
-	if tokenName == "" {
-		tokenName = c.GetString("token_name")
+	if tokenId <= 0 {
+		tokenId = GetContextKeyInt(c, constant.ContextKeyTokenId)
 	}
 	requestId := c.GetString(RequestIdKey)
-	key, built := BuildOssLogObjectKey(username, requestId, tokenName)
+	key, built := BuildOssLogObjectKey(userId, tokenId, requestId)
 	if !built {
 		return "", "", false
 	}

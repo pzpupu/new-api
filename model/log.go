@@ -289,7 +289,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
-	if _, ossURI, ok := common.RecordOssLogTarget(c, username, tokenName); ok {
+	if _, ossURI, ok := common.RecordOssLogTarget(c, userId, tokenId); ok {
 		if other == nil {
 			other = NewLogOther()
 		}
@@ -347,7 +347,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	var hasOssURI bool
 	if c != nil {
 		// 即使未开启消费日志落库（LogConsumeEnabled=false），仍需在此绑定 OSS Key 以触发请求结束后的异步上传。
-		_, ossURI, hasOssURI = common.RecordOssLogTarget(c, c.GetString("username"), params.TokenName)
+		_, ossURI, hasOssURI = common.RecordOssLogTarget(c, userId, params.TokenId)
 	}
 	if !common.LogConsumeEnabled {
 		return

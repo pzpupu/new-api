@@ -25,7 +25,7 @@ import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 
 const SAMPLE_OSS_URI =
-  'oss://my-bucket/newapi_logs/alice/20261202/default/20261202170000abcd1234.json'
+  'oss://my-bucket/newapi_logs/20261202/1/1/20261202170000abcd1234.json'
 
 const queryClients: QueryClient[] = []
 

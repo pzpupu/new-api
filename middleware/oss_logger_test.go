@@ -257,7 +257,7 @@ func TestOssLoggerGzipAndStreamingCapture(t *testing.T) {
 		}
 
 		assert.Equal(t, "audit-bucket", uploaded.bucket)
-		assert.Equal(t, "newapi_logs/alice/20261202/prod-key/20261202gzipreq01.json", uploaded.key)
+		assert.Equal(t, "newapi_logs/20261202/11/99/20261202gzipreq01.json", uploaded.key)
 		assert.Contains(t, string(uploaded.data), `"fingerprint_id":9007199254740993`, "64-bit integer precision must be preserved in non-streaming JSON response")
 
 		var doc map[string]any
@@ -313,6 +313,7 @@ func TestOssLoggerGzipAndStreamingCapture(t *testing.T) {
 
 		var doc map[string]any
 		require.NoError(t, common.Unmarshal(uploaded.data, &doc))
+		assert.Equal(t, "newapi_logs/20261202/12/0/20261202stream01.json", uploaded.key)
 		assert.Equal(t, `{"model":"gpt-4.1","stream":true}`, doc["request"])
 		assert.Equal(t, "", doc["model_mapping"])
 		assert.Equal(t, true, doc["is_streaming"])
@@ -330,13 +331,20 @@ func TestOssPathSanitizationRetryIdempotencyAndLogVisibility(t *testing.T) {
 		assert.Equal(t, "张三user-1.0", common.SanitizeOssPathSegment("张三/user-1.0"))
 		assert.Equal(t, "张三_user-1.0", common.SanitizeOssPathSegment("张三_user-1.0"))
 
-		key, ok := common.BuildOssLogObjectKey("张三/u1", "20261202req/01", "tok/../a")
+		key, ok := common.BuildOssLogObjectKey(42, 7, "20261202req/01")
 		require.True(t, ok)
-		assert.Equal(t, "newapi_logs/张三u1/20261202/tok..a/20261202req01.json", key)
+		assert.Equal(t, "newapi_logs/20261202/42/7/20261202req01.json", key)
 
-		_, ok = common.BuildOssLogObjectKey("alice", "short", "tok")
+		// 非正整数 userId / tokenId（例如 Playground 无令牌请求 tokenId=0）统一规范为 0
+		key, ok = common.BuildOssLogObjectKey(-3, 0, "20261202req02")
+		require.True(t, ok)
+		assert.Equal(t, "newapi_logs/20261202/0/0/20261202req02.json", key)
+
+		_, ok = common.BuildOssLogObjectKey(1, 2, "short")
 		assert.False(t, ok)
-		_, ok = common.BuildOssLogObjectKey("alice", "////////", "tok")
+		_, ok = common.BuildOssLogObjectKey(1, 2, "////////")
+		assert.False(t, ok)
+		_, ok = common.BuildOssLogObjectKey(1, 2, "////////abc")
 		assert.False(t, ok)
 	})
 
@@ -387,9 +395,21 @@ func TestOssPathSanitizationRetryIdempotencyAndLogVisibility(t *testing.T) {
 			Quota:     200,
 		})
 
-		expectedKey := "newapi_logs/张三test/20261202/tok..1/20261202retry001.json"
+		expectedKey := "newapi_logs/20261202/42/7/20261202retry001.json"
 		expectedURI := "oss://prod-bucket/" + expectedKey
 		assert.Equal(t, expectedKey, common.GetContextKeyString(c, constant.ContextKeyOssLogKey))
+
+		// 验证 RecordOssLogTarget 在入参为 0 时可回退读取 Gin 上下文中的 user_id / token_id
+		fallbackRec := httptest.NewRecorder()
+		fallbackCtx, _ := gin.CreateTestContext(fallbackRec)
+		fallbackCtx.Set(common.RequestIdKey, "20261202fallback1")
+		common.SetContextKey(fallbackCtx, constant.ContextKeyOssLogEligible, true)
+		common.SetContextKey(fallbackCtx, constant.ContextKeyUserId, 88)
+		common.SetContextKey(fallbackCtx, constant.ContextKeyTokenId, 15)
+		fbKey, fbURI, fbOK := common.RecordOssLogTarget(fallbackCtx, 0, 0)
+		require.True(t, fbOK)
+		assert.Equal(t, "newapi_logs/20261202/88/15/20261202fallback1.json", fbKey)
+		assert.Equal(t, "oss://prod-bucket/newapi_logs/20261202/88/15/20261202fallback1.json", fbURI)
 
 		allLogs, total, err := model.GetAllLogs(model.LogFilter{RequestId: "20261202retry001"}, 0, 10)
 		require.NoError(t, err)
@@ -591,6 +611,7 @@ func TestOssLoggerV2AnalyticsSchemaAndRetryAttempts(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(uploaded.data, &doc))
 
+	assert.Equal(t, "newapi_logs/20261222/11/99/20261222retryv201.json", uploaded.key)
 	assert.Equal(t, common.OssLogSchemaVersion, doc.SchemaVersion)
 	assert.Equal(t, 12, doc.ChannelID)
 	assert.Equal(t, "vendor-b-primary", doc.ChannelName)
