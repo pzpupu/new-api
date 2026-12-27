@@ -112,7 +112,6 @@ func TestLoadLogS3ConfigAndOssInit(t *testing.T) {
 		t.Setenv("S3_SECRET_ACCESS_KEY", "test-sk")
 		t.Setenv("S3_ENDPOINT", "https://oss-ap-northeast-2-internal.aliyuncs.com")
 		t.Setenv("S3_USE_PATH_STYLE", "false")
-		t.Setenv("OSS_BUCKET", "")
 
 		bucket, opts, enabled, err := loadLogS3Config()
 		require.NoError(t, err)
@@ -143,32 +142,7 @@ func TestLoadLogS3ConfigAndOssInit(t *testing.T) {
 		assert.False(t, opts.UsePathStyle)
 	})
 
-	t.Run("legacy OSS_* env derives S3-compatible OSS endpoints without mixing S3_*", func(t *testing.T) {
-		t.Setenv("S3_LOG_BUCKET", "")
-		t.Setenv("OSS_BUCKET", "mp-llm-proxy-logs")
-		t.Setenv("OSS_REGION", "oss-ap-northeast-2")
-		t.Setenv("OSS_ACCESS_KEY_ID", "oss-ak")
-		t.Setenv("OSS_ACCESS_KEY_SECRET", "oss-sk")
-		t.Setenv("OSS_ENDPOINT", "")
-		t.Setenv("OSS_INTERNAL", "false")
-
-		bucket, opts, enabled, err := loadLogS3Config()
-		require.NoError(t, err)
-		assert.True(t, enabled)
-		assert.Equal(t, "mp-llm-proxy-logs", bucket)
-		assert.Equal(t, "ap-northeast-2", opts.Region)
-		require.NotNil(t, opts.BaseEndpoint)
-		assert.Equal(t, "https://oss-ap-northeast-2.aliyuncs.com", *opts.BaseEndpoint)
-		assert.False(t, opts.UsePathStyle)
-
-		t.Setenv("OSS_INTERNAL", "true")
-		_, internalOpts, _, err := loadLogS3Config()
-		require.NoError(t, err)
-		require.NotNil(t, internalOpts.BaseEndpoint)
-		assert.Equal(t, "https://oss-ap-northeast-2-internal.aliyuncs.com", *internalOpts.BaseEndpoint)
-	})
-
-	t.Run("OssInit no-op when unset and enables with S3_LOG_BUCKET or OSS_BUCKET", func(t *testing.T) {
+	t.Run("OssInit no-op when S3_LOG_BUCKET is unset and enables when configured", func(t *testing.T) {
 		prevBucket := common.GetOssLogBucket()
 		prevUploader := currentOssUploader.Load()
 		t.Cleanup(func() {
@@ -179,7 +153,6 @@ func TestLoadLogS3ConfigAndOssInit(t *testing.T) {
 		currentOssUploader.Store(nil)
 		common.ConfigureOssLogBucket("")
 		t.Setenv("S3_LOG_BUCKET", "")
-		t.Setenv("OSS_BUCKET", "")
 		OssInit()
 		assert.Nil(t, currentOssUploader.Load())
 		assert.Empty(t, common.GetOssLogBucket())

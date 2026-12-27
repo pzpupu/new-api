@@ -37,67 +37,33 @@ type ossPutObjectFunc func(ctx context.Context, bucket, key string, data []byte)
 var currentOssUploader atomic.Pointer[ossPutObjectFunc]
 
 // loadLogS3Config 按标准 Amazon S3 协议解析日志上传桶与客户端选项。
-// 优先使用统一的 S3_* 环境变量（S3_LOG_BUCKET / S3_REGION / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY /
-// S3_ENDPOINT / S3_USE_PATH_STYLE）；若未配置 S3_LOG_BUCKET 但仍配置了旧 OSS_BUCKET，
-// 则使用 OSS_* 凭证按阿里云 OSS S3 兼容端点平滑兼容（绝不混用两套凭证），二者均未配置时返回 enabled=false。
+// 统一读取 S3_LOG_BUCKET / S3_REGION / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY /
+// S3_ENDPOINT / S3_USE_PATH_STYLE；未配置 S3_LOG_BUCKET 时返回 enabled=false。
 func loadLogS3Config() (bucket string, opts s3.Options, enabled bool, err error) {
-	if s3Bucket := strings.TrimSpace(os.Getenv("S3_LOG_BUCKET")); s3Bucket != "" {
-		region, _ := strings.CutPrefix(strings.TrimSpace(os.Getenv("S3_REGION")), "oss-")
-		if region != "" && !logS3RegionRe.MatchString(region) {
-			return "", s3.Options{}, true, fmt.Errorf("invalid S3_REGION %q (expected region ID such as ap-northeast-2)", region)
-		}
-		built, buildErr := service.BuildS3Options(service.S3ClientConfig{
-			Region:          region,
-			AccessKeyID:     os.Getenv("S3_ACCESS_KEY_ID"),
-			SecretAccessKey: os.Getenv("S3_SECRET_ACCESS_KEY"),
-			Endpoint:        os.Getenv("S3_ENDPOINT"),
-			UsePathStyle:    strings.EqualFold(strings.TrimSpace(os.Getenv("S3_USE_PATH_STYLE")), "true"),
-		})
-		if buildErr != nil {
-			return "", s3.Options{}, true, errors.New("S3_LOG_BUCKET is set, but S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, or S3_REGION is missing")
-		}
-		return s3Bucket, built, true, nil
-	}
-
-	ossBucket := strings.TrimSpace(os.Getenv("OSS_BUCKET"))
-	if ossBucket == "" {
+	s3Bucket := strings.TrimSpace(os.Getenv("S3_LOG_BUCKET"))
+	if s3Bucket == "" {
 		return "", s3.Options{}, false, nil
 	}
 
-	region, _ := strings.CutPrefix(strings.TrimSpace(os.Getenv("OSS_REGION")), "oss-")
-	ak := strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_ID"))
-	sk := strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_SECRET"))
-	if ak == "" || sk == "" || region == "" {
-		return "", s3.Options{}, true, errors.New("OSS_BUCKET is set, but OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, or OSS_REGION is missing")
+	region, _ := strings.CutPrefix(strings.TrimSpace(os.Getenv("S3_REGION")), "oss-")
+	if region != "" && !logS3RegionRe.MatchString(region) {
+		return "", s3.Options{}, true, fmt.Errorf("invalid S3_REGION %q (expected region ID such as ap-northeast-2)", region)
 	}
-	if !logS3RegionRe.MatchString(region) {
-		return "", s3.Options{}, true, fmt.Errorf("invalid OSS_REGION %q (expected region ID such as ap-northeast-2)", region)
-	}
-
-	endpoint := strings.TrimSpace(os.Getenv("OSS_ENDPOINT"))
-	if endpoint == "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("OSS_INTERNAL")), "true") {
-			endpoint = fmt.Sprintf("https://oss-%s-internal.aliyuncs.com", region)
-		} else {
-			endpoint = fmt.Sprintf("https://oss-%s.aliyuncs.com", region)
-		}
-	}
-
 	built, buildErr := service.BuildS3Options(service.S3ClientConfig{
 		Region:          region,
-		AccessKeyID:     ak,
-		SecretAccessKey: sk,
-		Endpoint:        endpoint,
-		UsePathStyle:    false,
+		AccessKeyID:     os.Getenv("S3_ACCESS_KEY_ID"),
+		SecretAccessKey: os.Getenv("S3_SECRET_ACCESS_KEY"),
+		Endpoint:        os.Getenv("S3_ENDPOINT"),
+		UsePathStyle:    strings.EqualFold(strings.TrimSpace(os.Getenv("S3_USE_PATH_STYLE")), "true"),
 	})
 	if buildErr != nil {
-		return "", s3.Options{}, true, buildErr
+		return "", s3.Options{}, true, errors.New("S3_LOG_BUCKET is set, but S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, or S3_REGION is missing")
 	}
-	return ossBucket, built, true, nil
+	return s3Bucket, built, true, nil
 }
 
-// OssInit 按环境变量按需初始化标准 Amazon S3 协议对象日志上传客户端。
-// 优先读取 S3_LOG_BUCKET + S3_* 环境变量；未配置时兼容旧 OSS_BUCKET + OSS_* 并通过标准 S3 协议访问。
+// OssInit 按 S3_* 环境变量按需初始化标准 Amazon S3 协议对象日志上传客户端。
+// 未配置 S3_LOG_BUCKET 时视为不启用并直接返回。
 func OssInit() {
 	bucket, opts, enabled, err := loadLogS3Config()
 	if !enabled {
