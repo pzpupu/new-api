@@ -11,10 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// GetDailyOverviews 列出 S3 中已有的每日总览日期（仅管理员）。
-// 超时复用 user_report.go 的 userReportS3Timeout。
+// GetDailyOverviews 列出 S3 报告桶中已有的每日总览日期（仅管理员）。
+// 超时复用 user_report.go 的 userReportTimeout。
 func GetDailyOverviews(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportS3Timeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportTimeout)
 	defer cancel()
 	entries, err := service.ListDailyOverviewDates(ctx)
 	if err != nil {
@@ -32,7 +32,7 @@ func GetDailyOverviews(c *gin.Context) {
 func GetDailyOverviewContent(c *gin.Context) {
 	date := c.Query("date")
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportS3Timeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportTimeout)
 	defer cancel()
 	content, err := service.GetDailyOverview(ctx, date)
 	if err != nil {

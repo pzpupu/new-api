@@ -1,14 +1,16 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,58 +18,73 @@ import (
 	"github.com/QuantumNous/new-api/common"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
-// 用户使用总结报告存储在 S3，key 形如
-// user-reports/{user_id}/{token_id}/{date}.json，
-// 由外部应用生成写入，本模块只负责只读拉取。
+// 用户使用总结报告存储在标准 S3 兼容对象存储（当前指向阿里云 OSS 报告桶 mp-llm-proxy-log-analysis，
+// 后续迁回 AWS S3 时只需切换 S3_* 环境变量并留空 S3_ENDPOINT），
+// key 形如 user-reports/{user_id}/{token_id}/{date}.json，由外部离线分析任务生成写入，
+// 本模块仅负责只读拉取。
 const (
-	userReportKeyPrefix = "user-reports/"
+	defaultUserReportBucket = "mp-llm-proxy-log-analysis"
+	userReportKeyPrefix     = "user-reports/"
 	// 单个报告对象的读取上限，防止异常超大对象打爆内存。报告是聚合 JSON，正常很小。
 	maxUserReportBytes = 5 << 20 // 5MB
 )
 
-// ErrUserReportNotFound 表示对应的报告对象在 S3 中不存在。
+// ErrUserReportNotFound 表示对应的报告对象在 S3 存储中不存在。
 var ErrUserReportNotFound = errors.New("user report not found")
 
 // date 必须严格是 YYYY-MM-DD，作为拼接 S3 key 前唯一的用户可控字符串，
 // 用它挡住任何路径穿越 / 非法 key。
 var userReportDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
+// reportObjectStore 抽象报告桶的只读 S3 对象操作，便于生产直连 *s3.Client 与单测注入替身。
+type reportObjectStore interface {
+	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+}
+
 var (
 	userReportOnce    sync.Once
-	userReportClient  *s3.Client
+	userReportClient  reportObjectStore
 	userReportBucket  string
 	userReportInitErr error
 )
 
-// initUserReportClient 懒加载 S3 客户端。凭证走环境变量静态密钥
-// （复用 relay/channel/aws 中相同的 static credentials 构造方式）。
+// loadUserReportS3Config 从统一 S3_* 环境变量加载报告桶名称与标准 S3 客户端配置。
+// 桶名优先取 S3_REPORT_BUCKET，其次回退兼容 S3_BUCKET，未设置时默认 mp-llm-proxy-log-analysis；
+// S3_USE_PATH_STYLE 默认 false（Virtual-Hosted-Style，同时兼容 AWS S3 与阿里云 OSS）。
+func loadUserReportS3Config() (s3.Options, string, error) {
+	bucket := strings.TrimSpace(os.Getenv("S3_REPORT_BUCKET"))
+	if bucket == "" {
+		bucket = strings.TrimSpace(os.Getenv("S3_BUCKET"))
+	}
+	if bucket == "" {
+		bucket = defaultUserReportBucket
+	}
+
+	opts, err := BuildS3Options(S3ClientConfig{
+		Region:          os.Getenv("S3_REGION"),
+		AccessKeyID:     os.Getenv("S3_ACCESS_KEY_ID"),
+		SecretAccessKey: os.Getenv("S3_SECRET_ACCESS_KEY"),
+		Endpoint:        os.Getenv("S3_ENDPOINT"),
+		UsePathStyle:    strings.EqualFold(strings.TrimSpace(os.Getenv("S3_USE_PATH_STYLE")), "true"),
+	})
+	if err != nil {
+		return s3.Options{}, "", errors.New("user report S3 storage not configured: S3_REGION / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY are required")
+	}
+	return opts, bucket, nil
+}
+
+// initUserReportClient 懒加载标准 S3 协议报告桶只读客户端。
 func initUserReportClient() {
 	userReportOnce.Do(func() {
-		bucket := common.GetEnvOrDefaultString("S3_BUCKET", "openai-proxy-user-reports")
-		region := common.GetEnvOrDefaultString("S3_REGION", "")
-		ak := common.GetEnvOrDefaultString("S3_ACCESS_KEY_ID", "")
-		sk := common.GetEnvOrDefaultString("S3_SECRET_ACCESS_KEY", "")
-		endpoint := common.GetEnvOrDefaultString("S3_ENDPOINT", "")
-
-		if region == "" || ak == "" || sk == "" {
-			userReportInitErr = errors.New("user report S3 storage not configured: S3_REGION / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY are required")
+		opts, bucket, err := loadUserReportS3Config()
+		if err != nil {
+			userReportInitErr = err
 			return
-		}
-
-		opts := s3.Options{
-			Region:      region,
-			Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(ak, sk, "")),
-			HTTPClient:  GetHttpClient(),
-		}
-		// 自定义 / 兼容 S3（如 MinIO）时需要 path-style 寻址。
-		if endpoint != "" {
-			opts.BaseEndpoint = aws.String(endpoint)
-			opts.UsePathStyle = true
 		}
 		userReportClient = s3.New(opts)
 		userReportBucket = bucket
@@ -85,7 +102,7 @@ type UserReportEntry struct {
 	LastModified int64  `json:"last_modified"`
 }
 
-// ListUserReports 列出某个用户在 S3 中已有的全部报告，按日期倒序（最新在前）。
+// ListUserReports 列出某个用户在 S3 报告桶中已有的全部报告，按日期倒序（最新在前），同日按 token_id 升序。
 func ListUserReports(ctx context.Context, userId int) ([]UserReportEntry, error) {
 	initUserReportClient()
 	if userReportInitErr != nil {
@@ -95,7 +112,7 @@ func ListUserReports(ctx context.Context, userId int) ([]UserReportEntry, error)
 	prefix := fmt.Sprintf("%s%d/", userReportKeyPrefix, userId)
 	var entries []UserReportEntry
 	var continuationToken *string
-	// ponytail: 全量列出该用户对象；单用户量级（token 数 × 天数）很小。
+	// 全量列出该用户对象；单用户量级（token 数 × 天数）很小。
 	// 若未来单用户报告数达到很大规模，再加服务端分页。
 	for {
 		out, err := userReportClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
@@ -122,23 +139,24 @@ func ListUserReports(ctx context.Context, userId int) ([]UserReportEntry, error)
 			}
 			entries = append(entries, entry)
 		}
-		if out.IsTruncated != nil && *out.IsTruncated && out.NextContinuationToken != nil {
+		if out.IsTruncated != nil && *out.IsTruncated && out.NextContinuationToken != nil && *out.NextContinuationToken != "" {
 			continuationToken = out.NextContinuationToken
 			continue
 		}
 		break
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Date != entries[j].Date {
-			return entries[i].Date > entries[j].Date
+	slices.SortFunc(entries, func(a, b UserReportEntry) int {
+		if c := cmp.Compare(b.Date, a.Date); c != 0 {
+			return c
 		}
-		return entries[i].TokenId < entries[j].TokenId
+		return cmp.Compare(a.TokenId, b.TokenId)
 	})
 	return entries, nil
 }
 
 // GetUserReport 拉取指定用户 / token / 日期的报告正文，原样透传 JSON。
+// 对象不存在时返回 ErrUserReportNotFound；date 非严格 YYYY-MM-DD 或正文超过 5MB / 非合法 JSON 时返回错误。
 func GetUserReport(ctx context.Context, userId, tokenId int, date string) (json.RawMessage, error) {
 	initUserReportClient()
 	if userReportInitErr != nil {
@@ -154,17 +172,19 @@ func GetUserReport(ctx context.Context, userId, tokenId int, date string) (json.
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		var nsk *s3types.NoSuchKey
-		if errors.As(err, &nsk) || awsHTTPStatusCode(err) == http.StatusNotFound {
+		if isS3NotFound(err) {
 			return nil, ErrUserReportNotFound
 		}
 		return nil, err
 	}
 	defer out.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(out.Body, maxUserReportBytes))
+	raw, err := io.ReadAll(io.LimitReader(out.Body, maxUserReportBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxUserReportBytes {
+		return nil, fmt.Errorf("report content exceeds maximum size of %d bytes", maxUserReportBytes)
 	}
 	// 通过项目统一 JSON wrapper 校验合法性，避免把坏数据塞进响应导致序列化失败。
 	var probe any
@@ -196,11 +216,12 @@ func parseUserReportKey(key string) (UserReportEntry, bool) {
 	return UserReportEntry{TokenId: tokenId, Date: date, Key: key}, true
 }
 
-// awsHTTPStatusCode 从 AWS SDK 错误中提取 HTTP 状态码（同 relay/channel/aws 的做法）。
-func awsHTTPStatusCode(err error) int {
-	var httpErr interface{ HTTPStatusCode() int }
-	if errors.As(err, &httpErr) {
-		return httpErr.HTTPStatusCode()
+// isS3NotFound 判断 S3 SDK 返回的错误是否为对象不存在（NoSuchKey 或 HTTP 404）。
+func isS3NotFound(err error) bool {
+	var nsk *s3types.NoSuchKey
+	if errors.As(err, &nsk) {
+		return true
 	}
-	return 0
+	var httpErr interface{ HTTPStatusCode() int }
+	return errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusNotFound
 }

@@ -16,7 +16,7 @@ import (
 )
 
 // 拉取 S3 报告的超时。报告对象很小，单次 List/Get 不应耗时太久。
-const userReportS3Timeout = 15 * time.Second
+const userReportTimeout = 15 * time.Second
 
 // GetUserReportsSelf 列出当前登录用户自己的报告。
 func GetUserReportsSelf(c *gin.Context) {
@@ -34,7 +34,7 @@ func GetUserReports(c *gin.Context) {
 }
 
 func listUserReports(c *gin.Context, userId int) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportS3Timeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportTimeout)
 	defer cancel()
 	entries, err := service.ListUserReports(ctx, userId)
 	if err != nil {
@@ -89,7 +89,7 @@ func getUserReportContent(c *gin.Context, userId int) {
 	}
 	date := c.Query("date")
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportS3Timeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), userReportTimeout)
 	defer cancel()
 	content, err := service.GetUserReport(ctx, userId, tokenId, date)
 	if err != nil {

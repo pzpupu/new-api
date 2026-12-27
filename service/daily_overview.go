@@ -1,25 +1,24 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
-// 管理员「每日使用总览」也存在同一个 S3 bucket，key 形如
-// daily-overview/{date}.json，是全站聚合（不区分用户），由外部应用生成写入，
-// 本模块只读拉取。复用 user_report.go 中的 S3 客户端与安全护栏
+// 管理员「每日使用总览」存储在同一个 S3 报告桶，key 形如
+// daily-overview/{date}.json，是全站聚合（不区分用户），由外部离线分析任务生成写入，
+// 本模块仅负责只读拉取。复用 user_report.go 中的 S3 客户端与安全护栏
 // （userReportClient / userReportBucket / userReportDateRe / maxUserReportBytes 等）。
 const dailyOverviewKeyPrefix = "daily-overview/"
 
@@ -31,7 +30,7 @@ type DailyOverviewEntry struct {
 	LastModified int64  `json:"last_modified"`
 }
 
-// ListDailyOverviewDates 列出 S3 中已有的全部每日总览，按日期倒序（最新在前）。
+// ListDailyOverviewDates 列出 S3 报告桶中已有的全部每日总览，按日期倒序（最新在前）。
 func ListDailyOverviewDates(ctx context.Context) ([]DailyOverviewEntry, error) {
 	initUserReportClient()
 	if userReportInitErr != nil {
@@ -57,7 +56,10 @@ func ListDailyOverviewDates(ctx context.Context) ([]DailyOverviewEntry, error) {
 			if !ok {
 				continue
 			}
-			entry := DailyOverviewEntry{Date: date, Key: *obj.Key}
+			entry := DailyOverviewEntry{
+				Date: date,
+				Key:  *obj.Key,
+			}
 			if obj.Size != nil {
 				entry.Size = *obj.Size
 			}
@@ -66,20 +68,21 @@ func ListDailyOverviewDates(ctx context.Context) ([]DailyOverviewEntry, error) {
 			}
 			entries = append(entries, entry)
 		}
-		if out.IsTruncated != nil && *out.IsTruncated && out.NextContinuationToken != nil {
+		if out.IsTruncated != nil && *out.IsTruncated && out.NextContinuationToken != nil && *out.NextContinuationToken != "" {
 			continuationToken = out.NextContinuationToken
 			continue
 		}
 		break
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Date > entries[j].Date
+	slices.SortFunc(entries, func(a, b DailyOverviewEntry) int {
+		return cmp.Compare(b.Date, a.Date)
 	})
 	return entries, nil
 }
 
 // GetDailyOverview 拉取指定日期的每日总览正文，原样透传 JSON。
+// 对象不存在时返回 ErrUserReportNotFound；date 非严格 YYYY-MM-DD 或正文超过 5MB / 非合法 JSON 时返回错误。
 func GetDailyOverview(ctx context.Context, date string) (json.RawMessage, error) {
 	initUserReportClient()
 	if userReportInitErr != nil {
@@ -95,17 +98,19 @@ func GetDailyOverview(ctx context.Context, date string) (json.RawMessage, error)
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		var nsk *s3types.NoSuchKey
-		if errors.As(err, &nsk) || awsHTTPStatusCode(err) == http.StatusNotFound {
+		if isS3NotFound(err) {
 			return nil, ErrUserReportNotFound
 		}
 		return nil, err
 	}
 	defer out.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(out.Body, maxUserReportBytes))
+	raw, err := io.ReadAll(io.LimitReader(out.Body, maxUserReportBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxUserReportBytes {
+		return nil, fmt.Errorf("daily overview content exceeds maximum size of %d bytes", maxUserReportBytes)
 	}
 	// 通过项目统一 JSON wrapper 校验合法性，避免把坏数据塞进响应导致序列化失败。
 	var probe any

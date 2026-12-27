@@ -91,13 +91,11 @@ require (
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/time v0.4.0 // indirect
 )
 
 require (
 	github.com/Azure/go-ntlmssp v0.1.1
 	github.com/alicebob/miniredis/v2 v2.38.0
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.105.1
 	github.com/openai/openai-go v1.12.0
 )
 
@@ -180,7 +178,7 @@ require (
 	github.com/QuantumNous/new-api/pluginkit v0.0.0
 	github.com/QuantumNous/new-api/relaykit v0.3.8
 	github.com/QuantumNous/new-api/tokenkit v0.0.0
-	github.com/aliyun/alibabacloud-oss-go-sdk-v2 v1.6.2
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.105.1
 )
 
 replace github.com/QuantumNous/new-api/pluginkit => ./pluginkit

@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -103,25 +104,71 @@ func TestShouldCaptureOssLog(t *testing.T) {
 	}
 }
 
-func TestBuildOssClientConfig(t *testing.T) {
-	t.Run("public access mode", func(t *testing.T) {
-		cfg := buildOssClientConfig("ak", "sk", "cn-hangzhou", false)
-		require.NotNil(t, cfg.Region)
-		assert.Equal(t, "cn-hangzhou", *cfg.Region)
-		assert.Nil(t, cfg.Endpoint)
-		assert.Nil(t, cfg.UseInternalEndpoint)
+func TestLoadLogS3ConfigAndOssInit(t *testing.T) {
+	t.Run("unified S3_* config supports Aliyun OSS endpoint with virtual-hosted style", func(t *testing.T) {
+		t.Setenv("S3_LOG_BUCKET", "mp-llm-proxy-logs")
+		t.Setenv("S3_REGION", "ap-northeast-2")
+		t.Setenv("S3_ACCESS_KEY_ID", "test-ak")
+		t.Setenv("S3_SECRET_ACCESS_KEY", "test-sk")
+		t.Setenv("S3_ENDPOINT", "https://oss-ap-northeast-2-internal.aliyuncs.com")
+		t.Setenv("S3_USE_PATH_STYLE", "false")
+		t.Setenv("OSS_BUCKET", "")
+
+		bucket, opts, enabled, err := loadLogS3Config()
+		require.NoError(t, err)
+		assert.True(t, enabled)
+		assert.Equal(t, "mp-llm-proxy-logs", bucket)
+		assert.Equal(t, "ap-northeast-2", opts.Region)
+		require.NotNil(t, opts.BaseEndpoint)
+		assert.Equal(t, "https://oss-ap-northeast-2-internal.aliyuncs.com", *opts.BaseEndpoint)
+		assert.False(t, opts.UsePathStyle)
+		assert.Equal(t, aws.RequestChecksumCalculationWhenRequired, opts.RequestChecksumCalculation)
+		assert.Equal(t, aws.ResponseChecksumValidationWhenRequired, opts.ResponseChecksumValidation)
 	})
 
-	t.Run("internal access mode", func(t *testing.T) {
-		cfg := buildOssClientConfig("ak", "sk", "cn-hangzhou", true)
-		require.NotNil(t, cfg.Region)
-		assert.Equal(t, "cn-hangzhou", *cfg.Region)
-		assert.Nil(t, cfg.Endpoint)
-		require.NotNil(t, cfg.UseInternalEndpoint)
-		assert.True(t, *cfg.UseInternalEndpoint)
+	t.Run("unified S3_* config supports native AWS S3 without endpoint", func(t *testing.T) {
+		t.Setenv("S3_LOG_BUCKET", "aws-llm-logs")
+		t.Setenv("S3_REGION", "ap-southeast-2")
+		t.Setenv("S3_ACCESS_KEY_ID", "aws-ak")
+		t.Setenv("S3_SECRET_ACCESS_KEY", "aws-sk")
+		t.Setenv("S3_ENDPOINT", "")
+		t.Setenv("S3_USE_PATH_STYLE", "")
+
+		bucket, opts, enabled, err := loadLogS3Config()
+		require.NoError(t, err)
+		assert.True(t, enabled)
+		assert.Equal(t, "aws-llm-logs", bucket)
+		assert.Equal(t, "ap-southeast-2", opts.Region)
+		assert.Nil(t, opts.BaseEndpoint)
+		assert.False(t, opts.UsePathStyle)
 	})
 
-	t.Run("OssInit no-op when OSS_BUCKET is unset and enables when configured", func(t *testing.T) {
+	t.Run("legacy OSS_* env derives S3-compatible OSS endpoints without mixing S3_*", func(t *testing.T) {
+		t.Setenv("S3_LOG_BUCKET", "")
+		t.Setenv("OSS_BUCKET", "mp-llm-proxy-logs")
+		t.Setenv("OSS_REGION", "oss-ap-northeast-2")
+		t.Setenv("OSS_ACCESS_KEY_ID", "oss-ak")
+		t.Setenv("OSS_ACCESS_KEY_SECRET", "oss-sk")
+		t.Setenv("OSS_ENDPOINT", "")
+		t.Setenv("OSS_INTERNAL", "false")
+
+		bucket, opts, enabled, err := loadLogS3Config()
+		require.NoError(t, err)
+		assert.True(t, enabled)
+		assert.Equal(t, "mp-llm-proxy-logs", bucket)
+		assert.Equal(t, "ap-northeast-2", opts.Region)
+		require.NotNil(t, opts.BaseEndpoint)
+		assert.Equal(t, "https://oss-ap-northeast-2.aliyuncs.com", *opts.BaseEndpoint)
+		assert.False(t, opts.UsePathStyle)
+
+		t.Setenv("OSS_INTERNAL", "true")
+		_, internalOpts, _, err := loadLogS3Config()
+		require.NoError(t, err)
+		require.NotNil(t, internalOpts.BaseEndpoint)
+		assert.Equal(t, "https://oss-ap-northeast-2-internal.aliyuncs.com", *internalOpts.BaseEndpoint)
+	})
+
+	t.Run("OssInit no-op when unset and enables with S3_LOG_BUCKET or OSS_BUCKET", func(t *testing.T) {
 		prevBucket := common.GetOssLogBucket()
 		prevUploader := currentOssUploader.Load()
 		t.Cleanup(func() {
@@ -131,19 +178,20 @@ func TestBuildOssClientConfig(t *testing.T) {
 
 		currentOssUploader.Store(nil)
 		common.ConfigureOssLogBucket("")
+		t.Setenv("S3_LOG_BUCKET", "")
 		t.Setenv("OSS_BUCKET", "")
 		OssInit()
 		assert.Nil(t, currentOssUploader.Load())
 		assert.Empty(t, common.GetOssLogBucket())
 
-		t.Setenv("OSS_BUCKET", "my-bucket")
-		t.Setenv("OSS_REGION", "oss-cn-shanghai")
-		t.Setenv("OSS_ACCESS_KEY_ID", "test-ak")
-		t.Setenv("OSS_ACCESS_KEY_SECRET", "test-sk")
-		t.Setenv("OSS_INTERNAL", "true")
+		t.Setenv("S3_LOG_BUCKET", "my-s3-log-bucket")
+		t.Setenv("S3_REGION", "ap-northeast-2")
+		t.Setenv("S3_ACCESS_KEY_ID", "test-ak")
+		t.Setenv("S3_SECRET_ACCESS_KEY", "test-sk")
+		t.Setenv("S3_ENDPOINT", "https://oss-ap-northeast-2-internal.aliyuncs.com")
 		OssInit()
 		assert.NotNil(t, currentOssUploader.Load())
-		assert.Equal(t, "my-bucket", common.GetOssLogBucket())
+		assert.Equal(t, "my-s3-log-bucket", common.GetOssLogBucket())
 	})
 }
 

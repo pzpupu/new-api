@@ -3,10 +3,13 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,11 +18,14 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
-	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 )
+
+var logS3RegionRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // maxOssLogBodyBytes 限制单侧（请求体或响应体）缓存在内存中的最大日志字节数（32 MiB），
 // 防止超大请求或大体积流式响应导致网关进程 OOM；超出部分照常透传但不再写入日志缓冲。
@@ -30,62 +36,100 @@ type ossPutObjectFunc func(ctx context.Context, bucket, key string, data []byte)
 // currentOssUploader 保存启动期初始化的异步上传函数；未启用时为 nil，热路径无锁读取。
 var currentOssUploader atomic.Pointer[ossPutObjectFunc]
 
-// OssInit 按环境变量按需初始化阿里云 OSS 客户端。
-// 未配置 OSS_BUCKET 时视为不启用并直接返回；配置 OSS_BUCKET 后要求同时提供合法的
-// OSS_ACCESS_KEY_ID、OSS_ACCESS_KEY_SECRET 与 OSS_REGION，并通过 OSS_INTERNAL=true 切换内网/公网访问。
-func OssInit() {
-	bucket := strings.TrimSpace(os.Getenv("OSS_BUCKET"))
-	if bucket == "" {
-		return
-	}
-
-	accessKeyID := strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_ID"))
-	accessKeySecret := strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_SECRET"))
-	region, _ := strings.CutPrefix(strings.TrimSpace(os.Getenv("OSS_REGION")), "oss-")
-	useInternal := os.Getenv("OSS_INTERNAL") == "true"
-
-	if accessKeyID == "" || accessKeySecret == "" || region == "" {
-		common.FatalLog(common.LogText("OSS_BUCKET is set, but OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, or OSS_REGION is missing"))
-		return
-	}
-	if !oss.IsValidRegion(region) {
-		common.FatalLog(common.LogText("invalid OSS_REGION %q (expected region ID such as cn-hangzhou)", region))
-		return
-	}
-
-	cfg := buildOssClientConfig(accessKeyID, accessKeySecret, region, useInternal)
-	client := oss.NewClient(cfg)
-	common.ConfigureOssLogBucket(bucket)
-	fn := ossPutObjectFunc(func(ctx context.Context, targetBucket, key string, data []byte) (string, error) {
-		result, err := client.PutObject(ctx, &oss.PutObjectRequest{
-			Bucket:      oss.Ptr(targetBucket),
-			Key:         oss.Ptr(key),
-			Body:        bytes.NewReader(data),
-			ContentType: oss.Ptr("application/json"),
+// loadLogS3Config 按标准 Amazon S3 协议解析日志上传桶与客户端选项。
+// 优先使用统一的 S3_* 环境变量（S3_LOG_BUCKET / S3_REGION / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY /
+// S3_ENDPOINT / S3_USE_PATH_STYLE）；若未配置 S3_LOG_BUCKET 但仍配置了旧 OSS_BUCKET，
+// 则使用 OSS_* 凭证按阿里云 OSS S3 兼容端点平滑兼容（绝不混用两套凭证），二者均未配置时返回 enabled=false。
+func loadLogS3Config() (bucket string, opts s3.Options, enabled bool, err error) {
+	if s3Bucket := strings.TrimSpace(os.Getenv("S3_LOG_BUCKET")); s3Bucket != "" {
+		region, _ := strings.CutPrefix(strings.TrimSpace(os.Getenv("S3_REGION")), "oss-")
+		if region != "" && !logS3RegionRe.MatchString(region) {
+			return "", s3.Options{}, true, fmt.Errorf("invalid S3_REGION %q (expected region ID such as ap-northeast-2)", region)
+		}
+		built, buildErr := service.BuildS3Options(service.S3ClientConfig{
+			Region:          region,
+			AccessKeyID:     os.Getenv("S3_ACCESS_KEY_ID"),
+			SecretAccessKey: os.Getenv("S3_SECRET_ACCESS_KEY"),
+			Endpoint:        os.Getenv("S3_ENDPOINT"),
+			UsePathStyle:    strings.EqualFold(strings.TrimSpace(os.Getenv("S3_USE_PATH_STYLE")), "true"),
 		})
-		if err != nil {
-			return "", err
+		if buildErr != nil {
+			return "", s3.Options{}, true, errors.New("S3_LOG_BUCKET is set, but S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, or S3_REGION is missing")
 		}
-		var reqID string
-		if result != nil && result.Headers != nil {
-			reqID = result.Headers.Get("X-Oss-Request-Id")
+		return s3Bucket, built, true, nil
+	}
+
+	ossBucket := strings.TrimSpace(os.Getenv("OSS_BUCKET"))
+	if ossBucket == "" {
+		return "", s3.Options{}, false, nil
+	}
+
+	region, _ := strings.CutPrefix(strings.TrimSpace(os.Getenv("OSS_REGION")), "oss-")
+	ak := strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_ID"))
+	sk := strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_SECRET"))
+	if ak == "" || sk == "" || region == "" {
+		return "", s3.Options{}, true, errors.New("OSS_BUCKET is set, but OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, or OSS_REGION is missing")
+	}
+	if !logS3RegionRe.MatchString(region) {
+		return "", s3.Options{}, true, fmt.Errorf("invalid OSS_REGION %q (expected region ID such as ap-northeast-2)", region)
+	}
+
+	endpoint := strings.TrimSpace(os.Getenv("OSS_ENDPOINT"))
+	if endpoint == "" {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("OSS_INTERNAL")), "true") {
+			endpoint = fmt.Sprintf("https://oss-%s-internal.aliyuncs.com", region)
+		} else {
+			endpoint = fmt.Sprintf("https://oss-%s.aliyuncs.com", region)
 		}
-		return reqID, nil
+	}
+
+	built, buildErr := service.BuildS3Options(service.S3ClientConfig{
+		Region:          region,
+		AccessKeyID:     ak,
+		SecretAccessKey: sk,
+		Endpoint:        endpoint,
+		UsePathStyle:    false,
 	})
-	currentOssUploader.Store(&fn)
-	common.SysLog(common.LogText("aliyun oss logger enabled"))
+	if buildErr != nil {
+		return "", s3.Options{}, true, buildErr
+	}
+	return ossBucket, built, true, nil
 }
 
-func buildOssClientConfig(accessKeyID, accessKeySecret, region string, useInternal bool) *oss.Config {
-	cfg := oss.LoadDefaultConfig().
-		WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKeyID, accessKeySecret)).
-		WithRegion(region).
-		WithConnectTimeout(10 * time.Second).
-		WithReadWriteTimeout(60 * time.Second)
-	if useInternal {
-		cfg = cfg.WithUseInternalEndpoint(true)
+// OssInit 按环境变量按需初始化标准 Amazon S3 协议对象日志上传客户端。
+// 优先读取 S3_LOG_BUCKET + S3_* 环境变量；未配置时兼容旧 OSS_BUCKET + OSS_* 并通过标准 S3 协议访问。
+func OssInit() {
+	bucket, opts, enabled, err := loadLogS3Config()
+	if !enabled {
+		return
 	}
-	return cfg
+	if err != nil {
+		common.FatalLog(common.LogText("%s", err.Error()))
+		return
+	}
+
+	client := s3.New(opts)
+	common.ConfigureOssLogBucket(bucket)
+	fn := ossPutObjectFunc(func(ctx context.Context, targetBucket, key string, data []byte) (string, error) {
+		// 显式传入 ContentLength 与可 Seek 的 bytes.Reader，确保 aws-sdk-go-v2 以标准单次 PUT 上传，
+		// 兼容原生 AWS S3 与阿里云 OSS 等 S3 兼容存储。
+		result, putErr := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:        aws.String(targetBucket),
+			Key:           aws.String(key),
+			Body:          bytes.NewReader(data),
+			ContentLength: aws.Int64(int64(len(data))),
+			ContentType:   aws.String("application/json"),
+		})
+		if putErr != nil {
+			return "", putErr
+		}
+		if result != nil {
+			return aws.ToString(result.ETag), nil
+		}
+		return "", nil
+	})
+	currentOssUploader.Store(&fn)
+	common.SysLog(common.LogText("s3 object logger enabled"))
 }
 
 // shouldCaptureOssLog 判断当前 HTTP 请求是否属于需要记录到 OSS 的目标 LLM 推理路由。
