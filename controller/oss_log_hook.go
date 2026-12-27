@@ -27,6 +27,7 @@ type relayOssHook struct {
 type relayOssAttempt struct {
 	trace              *common.OssLogTrace
 	channel            *model.Channel
+	isMultiKey         bool
 	startedAt          time.Time
 	hadFirstRespBefore bool
 }
@@ -42,10 +43,21 @@ func (h *relayOssHook) beginAttempt(c *gin.Context, relayInfo *relaycommon.Relay
 	if h == nil || h.trace == nil || channel == nil {
 		return relayOssAttempt{}
 	}
+	// 首跳时 controller/relay.go 的 getChannel 仅从 gin.Context 构造包含 Id/Type/Name/AutoBan 的精简 Channel，
+	// 缺少 Tag、Group、Priority、Weight 与 ChannelInfo；按渠道 ID 从缓存补全完整元数据以保证首跳与重试口径一致。
+	resolvedChannel := channel
+	if channel.Id > 0 && channel.Tag == nil && channel.Group == "" && channel.Priority == nil && channel.Weight == nil {
+		if common.MemoryCacheEnabled || model.DB != nil {
+			if full, err := model.CacheGetChannel(channel.Id); err == nil && full != nil {
+				resolvedChannel = full
+			}
+		}
+	}
 	attemptStart := time.Now().UTC()
 	hadFirstRespBefore := relayInfo != nil && relayInfo.HasSendResponse()
+	isMultiKey := resolvedChannel.ChannelInfo.IsMultiKey || common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
 	var multiKeyIndex *int
-	if channel.ChannelInfo.IsMultiKey {
+	if isMultiKey {
 		idx := common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
 		multiKeyIndex = &idx
 	}
@@ -54,22 +66,23 @@ func (h *relayOssHook) beginAttempt(c *gin.Context, relayInfo *relaycommon.Relay
 		usingGroup = relayInfo.UsingGroup
 	}
 	h.trace.BeginAttempt(common.OssLogAttempt{
-		ChannelID:       channel.Id,
-		ChannelName:     channel.Name,
-		ChannelTag:      channel.GetTag(),
-		ChannelType:     channel.Type,
-		ChannelTypeName: constant.GetChannelTypeName(channel.Type),
-		ChannelGroup:    channel.Group,
-		ChannelPriority: channel.GetPriority(),
-		ChannelWeight:   channel.GetWeight(),
+		ChannelID:       resolvedChannel.Id,
+		ChannelName:     resolvedChannel.Name,
+		ChannelTag:      resolvedChannel.GetTag(),
+		ChannelType:     resolvedChannel.Type,
+		ChannelTypeName: constant.GetChannelTypeName(resolvedChannel.Type),
+		ChannelGroup:    resolvedChannel.Group,
+		ChannelPriority: resolvedChannel.GetPriority(),
+		ChannelWeight:   resolvedChannel.GetWeight(),
 		UsingGroup:      usingGroup,
-		IsMultiKey:      channel.ChannelInfo.IsMultiKey,
+		IsMultiKey:      isMultiKey,
 		MultiKeyIndex:   multiKeyIndex,
 		UpstreamModel:   relayInfo.GetUpstreamModelName(),
 	}, attemptStart)
 	attempt := relayOssAttempt{
 		trace:              h.trace,
-		channel:            channel,
+		channel:            resolvedChannel,
+		isMultiKey:         isMultiKey,
 		startedAt:          attemptStart,
 		hadFirstRespBefore: hadFirstRespBefore,
 	}
@@ -143,7 +156,7 @@ func (a relayOssAttempt) finishFailure(c *gin.Context, relayInfo *relaycommon.Re
 	}
 	healthAction := "unchanged"
 	if a.channel != nil && a.channel.GetAutoBan() && service.ShouldDisableChannel(apiErr) {
-		if a.channel.ChannelInfo.IsMultiKey {
+		if a.isMultiKey {
 			healthAction = "key_disable_requested"
 		} else {
 			healthAction = "channel_disable_requested"

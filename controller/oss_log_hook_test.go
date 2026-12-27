@@ -155,3 +155,125 @@ func TestRelayOssHookAutoClosesAbortedAttemptAndNoOpsWhenDisabled(t *testing.T) 
 		assert.Nil(t, common.GetOssLogTrace(c))
 	})
 }
+
+func TestRelayOssHookFirstAttemptHydratesChannelMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("hydrates tag, group, priority, weight and multi-key from channel cache on first attempt", func(t *testing.T) {
+		prevCacheEnabled := common.MemoryCacheEnabled
+		prevAutoDisable := common.AutomaticDisableChannelEnabled
+		common.MemoryCacheEnabled = true
+		common.AutomaticDisableChannelEnabled = true
+		t.Cleanup(func() {
+			common.MemoryCacheEnabled = prevCacheEnabled
+			common.AutomaticDisableChannelEnabled = prevAutoDisable
+		})
+
+		const testChannelID = 94101
+		tag := "openrouter-prod"
+		priority := int64(25)
+		weight := uint(10)
+		autoBan := 1
+		model.CacheUpdateChannel(&model.Channel{
+			Id:       testChannelID,
+			Name:     "OpenRouter - 生产",
+			Type:     constant.ChannelTypeOpenRouter,
+			Group:    "svip,default",
+			Tag:      &tag,
+			Priority: &priority,
+			Weight:   &weight,
+			AutoBan:  &autoBan,
+			ChannelInfo: model.ChannelInfo{
+				IsMultiKey: true,
+			},
+		})
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		common.SetContextKey(c, constant.ContextKeyChannelId, testChannelID)
+		common.SetContextKey(c, constant.ContextKeyChannelName, "OpenRouter - 生产")
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenRouter)
+		common.SetContextKey(c, constant.ContextKeyChannelAutoBan, true)
+		common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, true)
+		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 3)
+
+		trace := common.InitOssLogTrace(c, time.Now().UTC())
+		hook := newRelayOssHook(c, types.RelayFormatOpenAI)
+		relayInfo := &relaycommon.RelayInfo{
+			UsingGroup:      "svip",
+			OriginModelName: "google/gemini-3.1-pro-preview",
+		}
+
+		// 首跳时 relayInfo.ChannelMeta 为 nil，getChannel 返回仅含 Id/Type/Name/AutoBan 的精简 Channel。
+		ch, chErr := getChannel(c, relayInfo, nil)
+		require.Nil(t, chErr)
+		require.NotNil(t, ch)
+		assert.Nil(t, ch.Tag)
+		assert.Empty(t, ch.Group)
+
+		attempt := hook.beginAttempt(c, relayInfo, ch)
+		authErr := types.NewOpenAIError(errors.New("invalid key"), types.ErrorCodeBadResponseStatusCode, http.StatusUnauthorized)
+		attempt.finishFailure(c, relayInfo, authErr, service.PolicyDecision{
+			Action: "stop",
+			Reason: "non_retryable",
+			Source: "global",
+		})
+
+		snap := trace.Snapshot()
+		require.Len(t, snap.Attempts, 1)
+		got := snap.Attempts[0]
+		assert.Equal(t, testChannelID, got.ChannelID)
+		assert.Equal(t, "OpenRouter - 生产", got.ChannelName)
+		assert.Equal(t, "openrouter-prod", got.ChannelTag)
+		assert.Equal(t, "svip,default", got.ChannelGroup)
+		assert.Equal(t, int64(25), got.ChannelPriority)
+		assert.Equal(t, 10, got.ChannelWeight)
+		assert.True(t, got.IsMultiKey)
+		require.NotNil(t, got.MultiKeyIndex)
+		assert.Equal(t, 3, *got.MultiKeyIndex)
+		assert.Equal(t, "key_disable_requested", got.HealthAction)
+	})
+
+	t.Run("falls back safely to context multi-key flags when cache and DB are unavailable", func(t *testing.T) {
+		prevCacheEnabled := common.MemoryCacheEnabled
+		prevAutoDisable := common.AutomaticDisableChannelEnabled
+		prevDB := model.DB
+		common.MemoryCacheEnabled = false
+		common.AutomaticDisableChannelEnabled = true
+		model.DB = nil
+		t.Cleanup(func() {
+			common.MemoryCacheEnabled = prevCacheEnabled
+			common.AutomaticDisableChannelEnabled = prevAutoDisable
+			model.DB = prevDB
+		})
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 94102)
+		common.SetContextKey(c, constant.ContextKeyChannelName, "fallback-channel")
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelAutoBan, true)
+		common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, true)
+		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 2)
+
+		trace := common.InitOssLogTrace(c, time.Now().UTC())
+		hook := newRelayOssHook(c, types.RelayFormatOpenAI)
+		relayInfo := &relaycommon.RelayInfo{UsingGroup: "default", OriginModelName: "gpt-4o"}
+
+		ch, chErr := getChannel(c, relayInfo, nil)
+		require.Nil(t, chErr)
+
+		attempt := hook.beginAttempt(c, relayInfo, ch)
+		authErr := types.NewOpenAIError(errors.New("invalid key"), types.ErrorCodeBadResponseStatusCode, http.StatusUnauthorized)
+		attempt.finishFailure(c, relayInfo, authErr, service.PolicyDecision{Action: "stop", Reason: "non_retryable", Source: "global"})
+
+		snap := trace.Snapshot()
+		require.Len(t, snap.Attempts, 1)
+		assert.True(t, snap.Attempts[0].IsMultiKey)
+		require.NotNil(t, snap.Attempts[0].MultiKeyIndex)
+		assert.Equal(t, 2, *snap.Attempts[0].MultiKeyIndex)
+		assert.Equal(t, "key_disable_requested", snap.Attempts[0].HealthAction)
+	})
+}

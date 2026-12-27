@@ -458,8 +458,9 @@ func TestOssLoggerV2AnalyticsSchemaAndRetryAttempts(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyTokenId, 99)
 		common.SetContextKey(c, constant.ContextKeyUsingGroup, "vip")
 		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyChannelId, 12)
-		common.SetContextKey(c, constant.ContextKeyChannelName, "vendor-b-primary")
+		// 刻意在 Context 中保留旧的首跳渠道信息，验证根层 channel_id/channel_name 严格复用最终 upstream。
+		common.SetContextKey(c, constant.ContextKeyChannelId, 8)
+		common.SetContextKey(c, constant.ContextKeyChannelName, "vendor-a-primary")
 		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
 		common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4o")
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "none")
