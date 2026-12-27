@@ -99,7 +99,7 @@ func BuildOssLogObjectKey(userId, tokenId int, requestId string) (string, bool) 
 	return key, true
 }
 
-// RecordOssLogTarget 为具备 OSS 记录资格的请求生成并绑定唯一的 OSS Object Key 与 URI（oss://{bucket}/{key}）。
+// RecordOssLogTarget 为具备日志记录资格的请求生成并绑定唯一的对象 Key 与 URI（s3://{bucket}/{key}）。
 // 若请求已在同一生命周期内的前次错误日志写入阶段绑定过 Key（渠道重试场景），直接复用既有 Key 以保证幂等。
 // 当入参 userId 或 tokenId <= 0 时，回退读取 Gin 上下文中的 ContextKeyUserId / ContextKeyTokenId。
 func RecordOssLogTarget(c *gin.Context, userId, tokenId int) (ossKey string, ossURI string, ok bool) {
@@ -112,7 +112,7 @@ func RecordOssLogTarget(c *gin.Context, userId, tokenId int) (ossKey string, oss
 	}
 	// 渠道重试可能先调用 RecordErrorLog 再调用 RecordConsumeLog，复用首个 Key 保证日志 URI 与上传对象一致。
 	if existingKey := GetContextKeyString(c, constant.ContextKeyOssLogKey); existingKey != "" {
-		return existingKey, "oss://" + bucket + "/" + existingKey, true
+		return existingKey, "s3://" + bucket + "/" + existingKey, true
 	}
 	if userId <= 0 {
 		userId = GetContextKeyInt(c, constant.ContextKeyUserId)
@@ -126,7 +126,7 @@ func RecordOssLogTarget(c *gin.Context, userId, tokenId int) (ossKey string, oss
 		return "", "", false
 	}
 	SetContextKey(c, constant.ContextKeyOssLogKey, key)
-	return key, "oss://" + bucket + "/" + key, true
+	return key, "s3://" + bucket + "/" + key, true
 }
 
 // OssLogTiming 记录端到端与上游单次尝试的耗时及吐字速度指标。

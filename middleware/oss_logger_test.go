@@ -417,7 +417,7 @@ func TestOssPathSanitizationRetryIdempotencyAndLogVisibility(t *testing.T) {
 		})
 
 		expectedKey := "newapi_logs/20261202/42/7/20261202retry001.json"
-		expectedURI := "oss://prod-bucket/" + expectedKey
+		expectedURI := "s3://prod-bucket/" + expectedKey
 		assert.Equal(t, expectedKey, common.GetContextKeyString(c, constant.ContextKeyOssLogKey))
 
 		// 验证 RecordOssLogTarget 在入参为 0 时可回退读取 Gin 上下文中的 user_id / token_id
@@ -430,7 +430,7 @@ func TestOssPathSanitizationRetryIdempotencyAndLogVisibility(t *testing.T) {
 		fbKey, fbURI, fbOK := common.RecordOssLogTarget(fallbackCtx, 0, 0)
 		require.True(t, fbOK)
 		assert.Equal(t, "newapi_logs/20261202/88/15/20261202fallback1.json", fbKey)
-		assert.Equal(t, "oss://prod-bucket/newapi_logs/20261202/88/15/20261202fallback1.json", fbURI)
+		assert.Equal(t, "s3://prod-bucket/newapi_logs/20261202/88/15/20261202fallback1.json", fbURI)
 
 		allLogs, total, err := model.GetAllLogs(model.LogFilter{RequestId: "20261202retry001"}, 0, 10)
 		require.NoError(t, err)
